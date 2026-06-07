@@ -12,3 +12,7 @@ output
 experiment
 data
 pp_simulation_result
+
+# Profiling / runtime artifacts (rocprofv3 scratch + torchtitan comm-trace dumps)
+.rocprofv3/
+outputs/

@@ -728,6 +728,30 @@ else
 fi
 
 
+# -------------------- Optional rocprofv3 GPU trace --------------------
+# Enable with ROCPROF_TRACE=1 (passed into the container by run_local_pretrain.sh).
+# Mirrors the maxtext-slurm wrapper: the lean per-domain set (kernel,rccl,marker)
+# keeps the .pftrace under rocprofv3's default 1GB perfetto buffer while retaining
+# ALL GPU kernels (--kernel-trace already holds GEMM, attention AND RCCL
+# ncclDevKernel). Per-host, per-PID output dirs so each torchrun rank writes its
+# own trace + kernel_trace.csv. Aggregate with tools/rocprof_kernel_stats.py.
+PROF_CMD=()
+if [[ "${ROCPROF_TRACE:-0}" == "1" && "${BACKEND:-}" != "MaxText" ]]; then
+    ROCPROF_OUTDIR="${ROCPROF_OUTDIR:-${PRIMUS_PATH}/output/rocprof}"
+    ROCPROF_TRACES="${ROCPROF_TRACES:-kernel,rccl,marker}"
+    mkdir -p "$ROCPROF_OUTDIR"; chmod a+w "$ROCPROF_OUTDIR" 2>/dev/null || true
+    PROF_CMD=(rocprofv3 --output-format pftrace csv --output-directory "${ROCPROF_OUTDIR}/%hostname%/%pid%")
+    # Optional time window (OPT-IN): only add --collection-period when DELAY/DURATION
+    # is set; a delayed window can yield an empty trace on rocprofv3 v1.0.0.
+    if [[ -n "${ROCPROF_DELAY:-}" || -n "${ROCPROF_DURATION:-}" ]]; then
+        _eff_dur="${ROCPROF_DURATION:-0}"; [[ "$_eff_dur" == "0" ]] && _eff_dur=999999
+        PROF_CMD+=(--collection-period "${ROCPROF_DELAY:-0}:${_eff_dur}:1"); unset _eff_dur
+    fi
+    IFS=',' read -ra _TK <<< "$ROCPROF_TRACES"; for _k in "${_TK[@]}"; do PROF_CMD+=("--${_k}-trace"); done; unset _TK
+    PROF_CMD+=(--)
+    LOG_INFO "[rocprofv3] wrapping torchrun: outdir=$ROCPROF_OUTDIR traces=$ROCPROF_TRACES"
+fi
+
 # -------------------- Launch Training --------------------
 if [ "${BACKEND:-}" == "MaxText" ]; then
     CMD="python primus/cli/main.py train pretrain --config $EXP $TRAIN_EXTRA_ARGS $*"
@@ -744,7 +768,7 @@ else
         NUMA_LAUNCHER="--no-python ./runner/helpers/numa_bind.sh python3"
     fi
 
-    CMD="torchrun ${DISTRIBUTED_ARGS[*]} $TORCHRUN_EXTRA_ARGS ${NUMA_LAUNCHER} primus/cli/main.py train pretrain --config $EXP $TRAIN_EXTRA_ARGS $*"
+    CMD="${PROF_CMD[*]} torchrun ${DISTRIBUTED_ARGS[*]} $TORCHRUN_EXTRA_ARGS ${NUMA_LAUNCHER} primus/cli/main.py train pretrain --config $EXP $TRAIN_EXTRA_ARGS $*"
 fi
 LOG_INFO "Launching distributed training with command: $CMD"
 

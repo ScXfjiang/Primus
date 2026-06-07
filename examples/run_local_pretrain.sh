@@ -137,8 +137,30 @@ if [ "$USING_AINIC" == "1" ]; then
         echo "Failed to detect NCCL_IB_TC and NCCL_IB_FIFO_TC"
     fi
     # VOLUME_ARGS+=(-v /mnt/shared:/mnt/shared)
-    # VOLUME_ARGS+=(-v /etc/libibverbs.d/:/etc/libibverbs.d:ro)
-    # VOLUME_ARGS+=(-v /usr/lib/x86_64-linux-gnu/libibverbs/:/usr/lib/x86_64-linux-gnu/libibverbs/:ro)
+
+    # --- Surgical ionic NIC ABI fix (host kernel verbs ABI vs container rdma-core ABI) ---
+    # Mount the host's libibverbs provider config + ONLY the host's libionic provider .so
+    # over the container's, so RCCL does RoCE/RDMA over the ionic NICs. This touches a
+    # single file (glibc-safe), unlike a broad -v /usr/lib/x86_64-linux-gnu mount which
+    # clobbers glibc on DLC (host glibc 2.35 < image 2.39) and breaks the container.
+    # Without this, 405B at 64-GPU fails with "ncclInternalError: Internal check failed"
+    # at NCCL Connect. Gated on the host actually having the ionic provider.
+    if [ -e /etc/libibverbs.d/ionic.driver ]; then
+        VOLUME_ARGS+=(-v /etc/libibverbs.d:/etc/libibverbs.d:ro)
+        _ionic_link=""
+        for _d in /usr/lib/x86_64-linux-gnu/libibverbs /usr/lib64/libibverbs /usr/lib/libibverbs; do
+            for _p in "$_d"/libionic-rdmav*.so; do
+                [ -e "$_p" ] && { _ionic_link="$_p"; break 2; }
+            done
+        done
+        if [ -n "$_ionic_link" ]; then
+            _ionic_real="$(readlink -f "$_ionic_link")"
+            echo "Node-${NODE_RANK}: [IONIC] surgical provider swap: host $_ionic_real -> container $_ionic_link"
+            VOLUME_ARGS+=(-v "$_ionic_real":"$_ionic_link":ro)
+        else
+            echo "Node-${NODE_RANK}: [IONIC] WARN: no host libionic-rdmav*.so found; RDMA may fail."
+        fi
+    fi
 fi
 
 export CLEAN_DOCKER_CONTAINER=${CLEAN_DOCKER_CONTAINER:-0}
@@ -204,6 +226,11 @@ docker_podman_proxy run --rm \
     --env REBUILD_PRIMUS_TURBO \
     --env REBUILD_UEP \
     --env USING_UEP \
+    --env ROCPROF_TRACE \
+    --env ROCPROF_OUTDIR \
+    --env ROCPROF_TRACES \
+    --env ROCPROF_DELAY \
+    --env ROCPROF_DURATION \
     "${ENV_ARGS[@]}" \
     --ulimit core=0:0 \
     --ipc=host --network=host \
