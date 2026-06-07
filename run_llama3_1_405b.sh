@@ -35,6 +35,19 @@ export CPUS_PER_TASK="${CPUS_PER_TASK:-96}"
 export NNODES="$NODES"
 export SLURM_PARTITION="$PARTITION"
 
+# -------------------- raw data + logs -> shared /perf_apps (not the small NFS home) --------------------
+# The home NFS is small (~100G); rocprofv3 traces + logs are large, so write them to
+# the big shared /perf_apps (74T, visible on all nodes), maxtext-style. The Primus
+# exp dir (output/amd, config dumps) stays in-repo since it is tiny.
+RUN_TAG="${RUN_TAG:-llama3.1-405b-$(date +%Y%m%d_%H%M%S)}"
+PERF_WORKSPACE="${PERF_WORKSPACE:-/perf_apps/xuefjian_primus}"
+export RUN_DIR="${RUN_DIR:-$PERF_WORKSPACE/$RUN_TAG}"
+mkdir -p "$RUN_DIR" 2>/dev/null || true
+chmod 777 "$PERF_WORKSPACE" "$RUN_DIR" 2>/dev/null || true   # container runs as root->nobody on NFS
+export LOG_DIR="$RUN_DIR"               # slurm launch log (host-side, run_slurm_pretrain.sh)
+export TRAIN_LOG="$RUN_DIR/train.log"   # in-container training log (run_pretrain.sh)
+echo "RUN_DIR (logs + raw data on /perf_apps): $RUN_DIR"
+
 # Node selection. NODELIST pins an explicit set; otherwise EXCLUDE the known-bad
 # DLC nodes: docker.sock permission denied (n05-21,n05-29,n02-33) and
 # mismatched/old libionic provider (n01-25,n01-29). If a run dies on a node with
@@ -92,7 +105,7 @@ export HSA_NO_SCRATCH_RECLAIM=1 NVTE_CK_USES_BWD_V3=1 PRIMUS_TURBO_ATTN_V3_ATOMI
 if [[ "${ROCPROF:-0}" == "1" ]]; then
     export ROCPROF_TRACE=1
     export ROCPROF_TRACES="${ROCPROF_TRACES:-kernel,rccl,marker}"
-    export ROCPROF_OUTDIR="${ROCPROF_OUTDIR:-$SCRIPT_DIR/output/rocprof}"
+    export ROCPROF_OUTDIR="${ROCPROF_OUTDIR:-$RUN_DIR/rocprof}"
     # rocprofv3 writes a `.rocprofv3` scratch dir in its CWD (= this repo root).
     # The container runs as root, squashed to `nobody` on the NFS home, so the repo
     # root must be world-writable for that scratch (output/ is already writable).
