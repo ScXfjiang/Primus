@@ -1,15 +1,16 @@
 # Llama-3.1-405B 8-Node FP8 Training Run (Primus + TorchTitan) — Report
 
-> **TL;DR** — 8-node / **64x MI355X** Llama-3.1-405B **FP8** pretraining on the Primus
-> framework (TorchTitan backend), 3 steps, reproduced end-to-end and profiled with
-> rocprofv3. Run **COMPLETED cleanly (exit 0 on all 8 nodes)**. Steady-state
-> **~636 tokens/s/device, ~1669 TFLOP/s/device (~33% MFU), ~39 s/step**. RDMA ran over
-> the AMD Pensando "ionic" NICs via a **surgical libionic provider mount** — without it,
-> 64-GPU NCCL init fails with `ncclInternalError: Internal check failed` (the same ionic
-> ABI mismatch documented for MaxText). One-click launcher: [`run_llama3_1_405b.sh`](run_llama3_1_405b.sh).
+> **TL;DR** — 8-node / **64x MI355X** Llama-3.1-405B **FP8** pretraining on Primus
+> (TorchTitan backend), reproduced end-to-end and profiled. Run **COMPLETED cleanly (exit 0
+> on all 8 nodes)**. Steady-state **~632 tokens/s/device, ~1660 TFLOP/s/device (~33% MFU),
+> ~39 s/step**. RDMA runs over the AMD Pensando "ionic" NICs via a **surgical libionic
+> provider mount**. **Profiling is done with PyTorch/TorchTitan's built-in `torch.profiler`
+> (NOT rocprofv3)** — see §7, which is the focus of this report: it captures **all 64 GPUs**
+> cleanly, whereas rocprofv3 fatally crashes at this scale. One-click launcher:
+> [`run_llama3_1_405b.sh`](run_llama3_1_405b.sh).
 
-Branch: `llama3_experiment_dlc`. Cluster: SMCI355 / DLC (partition `Compute-DCPT`).
-Runs: SLURM job **16107** (clean, 2026-06-07) and **16114** (rocprofv3-profiled).
+Cluster: SMCI355 / DLC (partition `Compute-DCPT`).
+Canonical run: SLURM job **16631** (torch.profiler, 2026-06-15, 10 steps).
 
 ---
 
@@ -19,10 +20,11 @@ Runs: SLURM job **16107** (clean, 2026-06-07) and **16114** (rocprofv3-profiled)
 |-----------|----------------|
 | GPUs | 8 nodes x 8 = **64x AMD Instinct MI355X** (gfx950 / CDNA4) |
 | Interconnect | AMD Pensando "ionic" NICs, RoCE/RDMA; intra-node XGMI |
-| RCCL | **2.27.7** (stock in the image; no PR #2063 rebuild — Primus did not need it) |
+| RCCL | **2.27.7** (stock in the image) |
 | NCCL net plugin | `librccl-anp.so` (ANP, ships in the image) |
 | Framework | **Primus** + **TorchTitan** backend (submodule `5fb7cc2e`), PyTorch |
-| Image | **`docker.io/rocm/primus:v26.2`** (PUBLIC). The private `...ainic77` image fails 64-GPU 405B with `ncclInternalError`. |
+| Image | **`docker.io/rocm/primus:v26.2`** (PUBLIC) |
+| Profiler | **PyTorch `torch.profiler`** via TorchTitan (roctracer 4.1 backend) |
 | Kernels | aiter FMHA (gfx950), Tensile FP8 GEMM, Triton fusions |
 
 ## 2. Model configuration (Llama-3.1-405B)
@@ -40,155 +42,187 @@ Runs: SLURM job **16107** (clean, 2026-06-07) and **16114** (rocprofv3-profiled)
 - **64-way pure FSDP** (ZeRO-3 style), no tensor parallelism. Log: `Building 1-D device mesh with ['dp_shard'], [64]`.
 - `local_batch_size = 3` (per GPU) -> **global batch = 192** (64 x 3); `gradient_accumulation_steps = 1`.
 - Tokens/step = 192 x 8192 = **1,572,864**.
-- Per-GPU memory: model shard 23.65 GiB; peak ~278 GiB (96.9% of HBM).
+- Per-GPU memory: peak ~278 GiB (96.9% of HBM).
+- **405B requires all 64 GPUs** (64-way FSDP); it does not fit on fewer nodes.
 
 ## 4. How it was run
-
-One command (the launcher encapsulates the whole proven recipe):
 
 ```bash
 cd /home/xuefjian/repos/Primus
 
-# Clean 3-step run on 8 known-good nodes (FP8, synthetic/mock data):
-NODELIST="smci355-ccs-aus-n02-25,smci355-ccs-aus-n03-33,smci355-ccs-aus-n04-21,\
-smci355-ccs-aus-n04-25,smci355-ccs-aus-n04-29,smci355-ccs-aus-n04-33,\
-smci355-ccs-aus-n05-33,smci355-ccs-aus-n06-25" \
-  ./run_llama3_1_405b.sh
+# Plain run (no profiling), 8 known-good nodes, FP8, synthetic/mock data:
+NODELIST="<8 nodes>" ./run_llama3_1_405b.sh
 
-# Or let it auto-exclude the known-bad nodes and pick any 8 idle:
-./run_llama3_1_405b.sh
-
-# With rocprofv3 GPU trace + per-kernel CSVs:
-ROCPROF=1 NODELIST="..." ./run_llama3_1_405b.sh
-
-# Aggregate kernel statistics afterwards:
-python3 tools/rocprof_kernel_stats.py output/rocprof --shorten --top 30
+# PROFILED run (torch.profiler -> per-rank Chrome traces); see SS7:
+STEPS=10 PERF_WORKSPACE=/perf_apps/xuefjian/<out> NODELIST="<8 nodes>" \
+  ./run_llama3_1_405b.sh \
+    --profiling.enable_profiling True \
+    --profiling.profile_freq 6 --profiling.profiler_warmup 3 --profiling.profiler_active 1 \
+    --profiling.save_traces_folder /perf_apps/xuefjian/<out>/profile_traces
 ```
 
-Knobs (env vars): `STEPS` (default 3), `BATCH` (3), `GBS` (192), `NODELIST` / `EXCLUDE`,
-`ROCPROF` (0/1), `DOCKER_IMAGE`, `HF_TOKEN` (default `skip`, token-free via public assets).
+Knobs: `STEPS`, `BATCH` (3), `GBS` (192), `NODELIST`/`EXCLUDE`, `DOCKER_IMAGE`, `SLURM_TIME`.
+The launcher forwards extra `--...` args straight to TorchTitan (so `--profiling.*` needs **no
+code change**). The gated meta-llama tokenizer is reused token-free from the cluster's public
+copy (`mock_data=True` supplies synthetic batches; no `HF_TOKEN`, no download).
 
 **Launch chain:** `run_llama3_1_405b.sh` -> `examples/run_slurm_pretrain.sh` (SLURM `srun`,
 8 nodes) -> `examples/run_local_pretrain.sh` (Docker + **surgical ionic mount**) ->
-`examples/run_pretrain.sh` (env + `torchrun` [+ optional `rocprofv3`]) ->
-`primus/cli/main.py` -> TorchTitan.
+`examples/run_pretrain.sh` (env + `torchrun`) -> `primus/cli/main.py` -> TorchTitan.
 
-The gated meta-llama tokenizer is reused token-free from the cluster's public copy
-`/apps/tas/0_public/data/torchtitan/Llama-3.1-405B` (copied into `data/torchtitan/`), so no
-real `HF_TOKEN` and no download are required (`mock_data=True` supplies synthetic batches).
+## 5. Network configuration (required for 64-GPU RDMA)
 
-## 5. Network configuration (the key part)
+The ionic NICs need an ABI-matching userspace provider. The container's rdma-core `ionic`
+provider expects kernel verbs ABI 4..4, while the host kernel exposes ABI 1. Without a fix,
+NCCL `Connect` fails at 64-GPU scale with `ncclInternalError: Internal check failed`.
 
-The ionic NICs need an ABI-matching userspace provider. The container's rdma-core
-`ionic` provider expects kernel verbs ABI 4..4, while the host kernel exposes ABI 1
-(`libibverbs: Driver ionic does not support the kernel ABI of 1 (supports 4 to 4)`). Without
-a fix, NCCL `Connect` fails at 64-GPU scale with `ncclInternalError: Internal check failed`.
-
-**Fix — surgical libionic provider mount** (added to `examples/run_local_pretrain.sh`,
-mirrors maxtext-slurm): bind-mount ONLY the host's real `libionic-rdmav*.so` over the
-container's path + mount `/etc/libibverbs.d`. This touches a single file (glibc-safe), unlike
-a broad `/usr/lib/x86_64-linux-gnu` mount which clobbers glibc (host 2.35 < image 2.39).
+**Fix — surgical libionic provider mount** (in `examples/run_local_pretrain.sh`): bind-mount
+ONLY the host's real `libionic-rdmav*.so` over the container's path + mount `/etc/libibverbs.d`.
+This touches a single file (glibc-safe), unlike a broad `/usr/lib/x86_64-linux-gnu` mount which
+clobbers glibc.
 
 ```
 [IONIC] surgical provider swap: host /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-187
         -> container /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so
 ```
 
-ionic NCCL / AINIC environment (set by `run_llama3_1_405b.sh`):
+ionic NCCL / AINIC env (set by `run_llama3_1_405b.sh`): `NCCL_IB_HCA=ionic_0..7`,
+`NCCL_SOCKET_IFNAME/GLOO_SOCKET_IFNAME=fenic`, `NCCL_IB_QPS_PER_CONNECTION=1`,
+`NCCL_IB_GID_INDEX=1`, `NCCL_IB_TC/FIFO_TC=104/192`, `NCCL_GDR_FLUSH_DISABLE=1`,
+`NCCL_CROSS_NIC/DMABUF_ENABLE=0`, `NCCL_NET_PLUGIN=librccl-anp.so`.
 
-| Setting | Value | Purpose |
-|---------|-------|---------|
-| `NCCL_IB_HCA` | `ionic_0..ionic_7` | the 8 ionic RDMA NICs |
-| `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` | `fenic` | OOB / bootstrap interface |
-| `NCCL_IB_QPS_PER_CONNECTION` | **1** | ionic QP table is small; >1 overflows at 8-node scale |
-| `NCCL_IB_GID_INDEX` | 1 | RoCE GID |
-| `NCCL_IB_TC` / `NCCL_IB_FIFO_TC` | 104 / 192 | traffic class |
-| `NCCL_IB_TIMEOUT` / `NCCL_IB_RETRY_CNT` | 300 / 20 | robust IB timeouts |
-| `NCCL_GDR_FLUSH_DISABLE` | 1 | GDR tuning for ionic |
-| `NCCL_CROSS_NIC` / `NCCL_DMABUF_ENABLE` | 0 / 0 | ionic-specific |
-| `NCCL_MAX_P2P_CHANNELS` | 56 | |
-| `NCCL_NET_PLUGIN` | `librccl-anp.so` | AMD ANP plugin (in image) |
+## 6. Results — performance (job 16631, 2026-06-15)
 
-Verified healthy: NCCL connected across all 64 GPUs, no socket fallback, no `ncclInternalError`.
+Per-step (torch.profiler active only at step 6; steps 2-5 and 8-10 are clean):
 
-## 6. Results — performance (clean run, job 16107)
+| Step | Tokens/s/device | TFLOP/s/device | Note |
+|------|-----------------|----------------|------|
+| 1 | 207 | 544 | compile + warmup (excluded) |
+| 2-5 | 631 / 637 / 636 / 631 | ~1660 | steady |
+| 6 | 627 | 1645 | profiler **active** (minor overhead) |
+| 7 | 588 | 1543 | profiler teardown |
+| 8-10 | 626 / 633 / 631 | ~1655 | steady |
 
-| Step | Step time | Tokens/s/device | TFLOP/s/device | Loss | Note |
-|------|-----------|-----------------|----------------|------|------|
-| 1 | — | 204 | 536 | 12.24 | compile + warmup |
-| 2 | ~39 s | 639 | 1677 | 48.86 | steady |
-| 3 | ~39 s | 633 | 1661 | 9.70 | steady |
+- **Steady-state (clean steps): ~632 tokens/s/device, ~1660 TFLOP/s/device, ~39 s/step.**
+- **MFU ~33%** (TFLOP/s / ~5 PFLOP/s MI355X dense-FP8 peak). **Ignore** TorchTitan's printed
+  `mfu` (wrong default peak); use **TFLOP/s/device**.
+- Global throughput ~632 x 64 ≈ **~40,400 tokens/s**.
+- **Profiling overhead is local to the active step** (step 6 = 627 vs ~632 steady) — steady
+  throughput is unaffected.
+- `mock_data=True` -> loss is not meaningful (throughput/plumbing reproduction).
+- Status: **COMPLETED, exit 0** on all 8 nodes.
 
-- **Steady-state (steps 2-3): ~636 tokens/s/device, ~1669 TFLOP/s/device, ~39 s/step.**
-- **MFU ~33%** (TFLOP/s / ~5 PFLOP/s MI355X dense-FP8 peak — same basis as the MaxText
-  report's 32.5%). **Note:** TorchTitan's printed `mfu` (~532%) uses a wrong default peak;
-  use **TFLOP/s/device** for comparison. Primus 405B FP8 (~1669) is on par with MaxText/JAX (~1626).
-- Global throughput: ~636 x 64 ≈ **~40,700 tokens/s** (1,572,864 tokens / ~39 s).
-- **Loss is not meaningful here** — `mock_data=True` feeds synthetic batches (this is a
-  throughput / plumbing reproduction, not a convergence run).
-- Status: **COMPLETED, exit 0** on all 8 nodes. Profiling overhead negligible for steady
-  steps (profiled job 16114 step 2 = 644 tps / 1689 TFLOP/s, matches the non-profiled 639/1677).
+---
 
-## 7. Profiling (rocprofv3)
+## 7. Profiling — how to generate Primus profiling data (the important part)
 
-Enabled with `ROCPROF=1`; the wrapper lives in `examples/run_pretrain.sh` (mirrors
-maxtext-slurm `_train.sh`): lean per-domain set `kernel,rccl,marker` keeps each `.pftrace`
-under the 1 GB perfetto buffer while retaining all GPU kernels.
+**Use PyTorch/TorchTitan's built-in `torch.profiler`. Do NOT use rocprofv3 for Primus at
+64-GPU scale** — it crashes (see §7.3).
 
-```
-rocprofv3 --output-format pftrace csv --output-directory output/rocprof/%hostname%/%pid% \
-          --kernel-trace --rccl-trace --marker-trace -- torchrun ... primus/cli/main.py ...
-```
+### 7.1 Method (recommended)
 
-Because TorchTitan uses **8 worker processes per node (1 per GPU)** (vs MaxText/JAX's 1
-process/node), rocprofv3 produces **8 traces per node (1 GPU each, ~555 MB)**, not 1
-combined trace. Artifacts under `output/rocprof/`:
+TorchTitan has a native `torch.profiler` integration ([`torchtitan/tools/profiling.py`](third_party/torchtitan/torchtitan/tools/profiling.py)).
+Enable it via CLI overrides forwarded by the launcher (no code change):
 
-```
-<host>/<pid>/<host>/<pid>_results.pftrace     # GPU timeline, per rank -> https://ui.perfetto.dev
-<host>/<pid>/<host>/<pid>_kernel_trace.csv    # per-kernel records (64 = 8 nodes x 8 ranks)
-kernel_stats.csv                               # aggregated kernel statistics
+```bash
+STEPS=10 PERF_WORKSPACE=/perf_apps/xuefjian/<out> NODELIST="<8 nodes>" \
+  ./run_llama3_1_405b.sh \
+    --profiling.enable_profiling True \
+    --profiling.profile_freq 6 \
+    --profiling.profiler_warmup 3 \
+    --profiling.profiler_active 1 \
+    --profiling.save_traces_folder /perf_apps/xuefjian/<out>/profile_traces
 ```
 
-**Compute/comm overlap** is visible within a single rank's trace: compute runs on HIP
-stream 0 (GEMM + attention + fusions), RCCL on separate streams (`ncclDevKernel`); open one
-`.pftrace` and check whether RCCL slices overlap compute (hidden) or are exposed.
+- **Schedule:** torch.profiler runs `wait = profile_freq - (warmup + active)`, then `warmup`,
+  then `active` steps. With `profile_freq=6, warmup=3, active=1` it captures **step 6** (a
+  steady step; Primus step 1 is the compile/warmup step). `STEPS` must be `>= profile_freq`;
+  use `STEPS=10` to also get clean steady steps before and after the profiled one.
+- **Output path:** `save_traces_folder` is `os.path.join(base, folder)` — pass an **absolute
+  `/perf_apps/...` path** to route traces straight to the big share (avoids filling `$HOME`).
+- **Output layout (per-rank Chrome trace JSON):**
+  ```
+  <save_traces_folder>/iteration_6/<host>_<pid>/rank<N>_trace.json
+  ```
 
-## 8. Kernel breakdown (cluster-wide, 64 ranks, 3 steps)
+### 7.2 Why this works (and what you get)
 
-| Category | Share | Detail |
-|----------|-------|--------|
-| **RCCL** (`ncclDevKernel`) | ~52% | inflated by the first-step init barrier (one instance up to 43 s) |
-| **FP8 GEMM** (`Cijk_*` Tensile) | ~32% | F8BS 17.1% + F8B8BS 15.0% (MT256x256x128) |
-| **Attention** (`aiter::fmha_*`) | ~4% | bwd + fwd (hd128, causal, BF16) |
-| copy / Triton fusions (RMSNorm, scaled_mm, silu, FP8 abs/max) | ~12% | |
+`torch.profiler` runs **inside each training process and finalizes per-process independently**,
+so it scales cleanly to all 64 ranks. Verified on job 16631:
 
-Totals: 117 unique kernels, ~1.96M dispatches. **Caveat:** the RCCL share is overlap-blind
-(sum of kernel durations) and heavily inflated by the slow profiled step-1 startup barriers.
-For a steady-state breakdown, filter `kernel_trace.csv` to the step 2-3 time window; the
-MaxText steady-state reference is ~58% GEMM / ~21% RCCL / ~10% attention.
+- **64 / 64 rank traces written, complete and uniform** (~110 MB each, 6.9 GB total), exit 0,
+  no crash, no manual cleanup.
+- Each trace is a Chrome Trace Event JSON (rank 0: ~398k events) containing **GPU kernel
+  events** (`cat=kernel`, e.g. `ncclDevKernel_*`, Tensile `Cijk_*`, aiter `fmha_*`),
+  `gpu_memcpy`, host `cpu_op` / `cuda_runtime`, **CPU->GPU launch flows** (`ac2g`), and op
+  **input shapes** (`record_shapes`).
+- **Consumable two ways:**
+  - **TraceLens** (`pip install git+https://github.com/AMD-AGI/TraceLens.git`):
+    `TraceLens_generate_perf_report_pytorch --profile_json_path rank0_trace.json` -> GPU
+    timeline breakdown (compute / exposed-comm / idle), per-op + per-shape tables, roofline.
+  - **Perfetto UI** (https://ui.perfetto.dev): drag-drop a `rankN_trace.json` (gzip first if
+    >100 MB) to see the GPU kernel timeline per stream, with CPU->kernel flows.
 
-## 9. Cluster gotchas encountered (node selection matters)
+### 7.3 Why NOT rocprofv3 (the failure, with evidence)
+
+Wrapping `torchrun` in `rocprofv3` (the old `ROCPROF=1` path) **fatally crashes at 64-GPU
+scale**. A controlled experiment (job 16619, finalize left running, monitored 30 min) showed:
+
+```
+F ... metadata.cpp:751] Information of the agent with handle: 32106 is not present
+   <stack trace>  ->  rocprofv3 caught signal 6 (SIGABRT)
+```
+
+- rocprofv3 finishes the run, starts serializing per-GPU traces, then hits a **fatal
+  "agent handle not present"** assertion and calls `abort()` (SIGABRT). Its crash handler then
+  re-catches signal 6 and **busy-spins** (processes stuck at ~112% CPU in `futex_wait`).
+- **Output is partial and waiting does not help:** counts froze at **1 pftrace + 9 non-empty
+  CSVs** and did not move over a 26-minute watch. The per-rank `kernel_trace.csv` are
+  **all-or-nothing** — most are **empty** (the ranks whose finalize didn't complete); only the
+  ranks serialized before the abort have data. Different runs freeze at different counts
+  (1 / 10 / 14) due to the race.
+- **Root cause:** Primus runs **64 processes per job (1 per GPU)**, and every process sets
+  `HIP_VISIBLE_DEVICES=0..7` (sees all 8 node GPUs), so each of the 64 rocprofv3 sessions
+  enumerates all 8 agents -> agent-handle/metadata bookkeeping conflicts during serialization
+  -> fatal. **MaxText is immune** (1 process/node -> 8 clean sessions). rocprofv3 here is
+  **rocm-7.2.0**.
+- If rocprofv3 is ever required for Primus, the only reliable workarounds are: profile **one
+  rank per node**, restrict each session to **its own GPU**, or use a **patched/newer
+  rocprofiler-sdk**. torch.profiler (§7.1) avoids the whole problem and is the recommended path.
+
+---
+
+## 8. Kernel breakdown
+
+Generate it from the torch.profiler traces with TraceLens (per §7.2), which gives the GPU
+timeline (compute / exposed-comm / idle), per-category kernel time (GEMM / RCCL / attention /
+fusions), per-shape detail, and roofline TFLOP/s. Steady-state shape on MI355X is FP8-GEMM +
+RCCL dominated. Because Primus overlaps FSDP collectives behind compute, its summed RCCL time
+is large but mostly **hidden** (not on the critical path) — confirm this on a rank's timeline
+(GEMM/attention on the compute stream, `ncclDevKernel` on separate streams).
+
+## 9. Cluster gotchas
 
 | Issue | Symptom | Mitigation |
 |-------|---------|------------|
+| **rocprofv3 fatal crash** | `metadata.cpp:751 agent handle not present` -> SIGABRT; only ~1-14/64 traces survive | **Use torch.profiler** (§7), not `ROCPROF=1` |
 | ionic NIC ABI mismatch | `ncclInternalError` at 64-GPU NCCL Connect | surgical libionic mount (built into `run_local_pretrain.sh`) |
 | docker.sock permission denied | task exits 1 at container launch (e.g. `n05-21`, `n05-29`, `n02-33`) | `EXCLUDE`/`NODELIST` to skip them |
-| mismatched/old libionic on some nodes | step-1 OK then `HIP error: illegal memory access` (FSDP reduce-scatter) on `n01-25`, `n01-29` | exclude old-libionic nodes; use uniform `1.1.54.0-187` nodes |
-| NFS root_squash on `$HOME` | container (root->nobody) can't write the mounted repo | `output/`, `data/`, `third_party/` world-writable; `ROCPROF=1` also needs the repo root writable for the `.rocprofv3` scratch |
+| mismatched/old libionic | step-1 OK then `HIP error: illegal memory access` on `n01-25`, `n01-29` | use uniform `1.1.54.0-187` nodes |
+| NFS root_squash on `$HOME` | container (root->nobody) can't write the mounted repo | `output/`, `data/`, `third_party/` world-writable; route profiler traces to `/perf_apps` |
 
-The launcher's default `EXCLUDE` already skips the known-bad DLC nodes.
+## 10. Files / knobs for this reproduction
 
-## 10. Files added / changed for this reproduction
+| File | Role |
+|------|------|
+| [`run_llama3_1_405b.sh`](run_llama3_1_405b.sh) | one-click launcher (recipe + node knobs); forwards `--profiling.*` to TorchTitan |
+| [`examples/run_local_pretrain.sh`](examples/run_local_pretrain.sh) | surgical ionic provider mount |
+| [`examples/run_slurm_pretrain.sh`](examples/run_slurm_pretrain.sh) | `SLURM_EXCLUDE` / `SLURM_TIME` support |
+| [`third_party/torchtitan/torchtitan/tools/profiling.py`](third_party/torchtitan/torchtitan/tools/profiling.py) | TorchTitan's `torch.profiler` integration (the profiling path used here) |
 
-| File | Change |
-|------|--------|
-| [`run_llama3_1_405b.sh`](run_llama3_1_405b.sh) | NEW — one-click launcher (recipe + `ROCPROF`/node knobs) |
-| [`tools/rocprof_kernel_stats.py`](tools/rocprof_kernel_stats.py) | NEW — kernel-stats aggregator (from maxtext-slurm) |
-| `examples/run_pretrain.sh` | added the `rocprofv3` wrapper (`ROCPROF_TRACE=1`) |
-| `examples/run_local_pretrain.sh` | added the surgical ionic provider mount + `ROCPROF_*` env passthrough |
-| `examples/run_slurm_pretrain.sh` | added `SLURM_EXCLUDE` node-exclusion support |
-| `third_party/torchtitan` | submodule initialized (`5fb7cc2e`) |
+**Note:** the older `rocprofv3` wrapper (`ROCPROF=1` in `examples/run_pretrain.sh`) and the
+`tools/rocprof_kernel_stats.py` aggregator are **deprecated for Primus** because of the §7.3
+crash; they remain only for reference. Use the `torch.profiler` path in §7.
 
-Related: maxtext-slurm [`LLAMA31_405B_RUN_REPORT.md`](../maxtext-slurm/LLAMA31_405B_RUN_REPORT.md),
-[`ROCPROF_TRACE_REPORT.md`](../maxtext-slurm/ROCPROF_TRACE_REPORT.md) (same cluster, JAX/MaxText side).
+Related: maxtext-slurm [`LLAMA31_405B_RUN_REPORT.md`](../maxtext-slurm/LLAMA31_405B_RUN_REPORT.md)
+(JAX/MaxText side, which **does** use rocprofv3 successfully — 1 process/node, no crash).
